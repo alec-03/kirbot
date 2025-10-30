@@ -1,0 +1,592 @@
+/*
+
+controls the robot arm
+
+*/
+
+#include <Servo.h>
+#include <cmath>
+#include <functional>
+#include <algorithm>
+#include <Wire.h>
+#include <Adafruit_PWMServoDriver.h>
+
+#define PI 3.1415926535897932384626433832795
+#define HALF_PI 1.5707963267948966192313216916398
+#define TWO_PI 6.283185307179586476925286766559
+#define DEG_TO_RAD 0.017453292519943295769236907684886
+#define RAD_TO_DEG 57.295779513082320876798154814105
+
+#define SECONDS_TO_MILLIS 1000
+
+#define STD_SERVO 1
+#define MICRO_SERVO 2
+
+//pulse width for min angle on std servo (microseconds)
+#define STD_SERVO_MIN_PL 150
+//pulse width for max angle on std servo (microseconds)
+#define STD_SERVO_MAX_PL 600
+
+//pulse width for min angle on micro servo (microseconds)
+#define MICRO_SERVO_MIN_PL 150
+//pulse width for max angle on micro servo (microseconds)
+#define MICRO_SERVO_MAX_PL 600
+//the frequency that the servo runs at
+#define SERVO_FREQUENCY 50
+
+// length of the directive queue; how many directives can be stored at once
+#define QUEUE_LEN 50
+
+
+SINK(motion_queue, Pointer, QUEUE_LEN);
+SOURCE(response, Pointer);
+
+Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver();
+
+struct Joint {
+    const int servoNum;   // the number/label for this servo
+    float position;       // The position of the servo (radians)
+    float minAngle;       // The minimum angle of this joint (radians)
+    float maxAngle;       // The maximum angle of this joint (radians)
+    float maxVelocity;    // Top speed in radians per second at 6 volts
+    float minPulseLen;
+    float maxPulseLen;
+
+    std::function<float(float)> cf;     // Correction function, goes from model angle to IRL angle
+    std::function<float(float)> ci;     // Correction inverse, goes from IRL angle to model angle
+
+    // Constructor using a member initializer list
+    Joint(int servoNum, float defaultRadians, float minAngle, float maxAngle, int servoType, std::function<float(float)> correction, std::function<float(float)> inverse_correction)
+     : servoNum(servoNum), position(defaultRadians), minAngle(minAngle), maxAngle(maxAngle) {
+        cf = correction;
+        ci = inverse_correction;
+        if(servoType == STD_SERVO) {
+            minPulseLen = STD_SERVO_MIN_PL;
+            maxPulseLen = STD_SERVO_MAX_PL;
+            maxVelocity = 6.5;
+        }
+        if(servoType == MICRO_SERVO) {
+            minPulseLen = MICRO_SERVO_MIN_PL;
+            maxPulseLen = MICRO_SERVO_MAX_PL;
+            maxVelocity = 7.5;
+        }
+    }
+    inline void setMinPulse(float minPulseLen) {
+        this->minPulseLen = minPulseLen;
+    }
+    inline void setMaxPulse(float maxPulseLen) {
+        this->maxPulseLen = maxPulseLen;
+    }
+
+    inline bool canReach(float theta) {
+        //theta = cf(theta);
+        return theta >= minAngle && theta <= maxAngle;
+    }
+
+    inline int roundf(float x) {
+        int base = (int) x;
+        return (x - (float) base > 0.5) ? base + 1 : base;
+    }
+
+    inline int mapPWM(int theta) {
+        return map(theta, 0, 1800, minPulseLen, maxPulseLen);
+    }
+
+    inline int rotate(float theta) {
+        if(!canReach(theta)) {
+            return 1;
+        } 
+        const int corrected = roundf(RAD_TO_DEG * 10 * cf(theta));
+
+        // Serial.println("Rotating: ");
+        // Serial.print("Servonum: ");
+        // Serial.println(servoNum);
+        // Serial.print("Angle: ");
+        // Serial.print(theta);
+        // Serial.print(" ");
+        // Serial.println(mapPWM(corrected));
+
+
+        pwm.setPWM(servoNum, 0, mapPWM(corrected));
+        position = ci(DEG_TO_RAD / 10 * (float) corrected);
+        //position = theta;
+        return 0;
+    }
+
+};
+// for joints whose zero is pointing straight up
+auto half_pi_offset = [](float f){return f + HALF_PI;};
+// inverse of half_pi_offset
+auto half_pi_inverse = [](float f){return f - HALF_PI;};
+// for joints whose zero is true zero (lower 1)
+auto no_offset = [](float f){return f;};
+// for the lower2, reflects across y axis
+auto reflect = [](float f){return PI - f;};
+
+//relative to the frame, values will be pi/2
+
+Joint base(   0, 0, -HALF_PI, HALF_PI, STD_SERVO,   half_pi_offset,   half_pi_inverse);
+Joint lower1( 1, 0, 0,        PI,      STD_SERVO,   no_offset,        no_offset);
+Joint lower2( 2, 0, 0,        PI,      STD_SERVO,   reflect,          reflect);
+Joint mid(    3, 0, -HALF_PI, HALF_PI, STD_SERVO,   half_pi_offset,   half_pi_inverse);
+Joint upper(  4, 0, -HALF_PI, HALF_PI, MICRO_SERVO, half_pi_offset,   half_pi_inverse);
+Joint grip(   5, 0, 0,        180, MICRO_SERVO,     no_offset,        no_offset);
+                    
+// length of lower arm in centimeters
+constexpr float l2 = 17.75;
+// length of middle arm in centimeters
+constexpr float l3 = 15.25;
+// length from middle arm length to center of end-effector in centimeters
+constexpr float l4 = 4;
+
+constexpr int dt = 15; // ms resolution for trajectory
+
+// the current state of the end-effector's frame
+BLA::Matrix<4, 4> state;
+
+BLA::Matrix<4, 4> zero_state;
+
+//-----------------------------------------------------------------------------------------
+
+inline void operate_gripper(float theta) {
+    grip.rotate(theta);
+}
+
+/**
+ * executes the a trajectory matrix on an array of joints, 
+ * trajectories is a [#joint]X5 matrix representing a 4th order polynomial for each joint
+ */
+inline void execute_trajectory(float** trajectories, float t_e) {
+    auto p = [trajectories](int i, float t){
+        float t2 = t * t;
+        float t3 = t2 * t;
+        float t4 = t3 * t;
+        float t5 = t4 * t;
+
+        const float *a = trajectories[i];
+        return a[0] + a[1] * t + a[2] * t2 + a[3] * t3 + a[4] * t4 + a[5] * t5;
+    };
+    //TODO should this be i <= timesteps? 
+    //TODO for some reason the joints have some inaccuracy.
+
+    unsigned int timesteps = (t_e * SECONDS_TO_MILLIS / dt);
+    for(unsigned int i = 0; i < timesteps; i++) {
+        float then, now;
+        then = millis();
+        float step = ((float)(dt * i)) / SECONDS_TO_MILLIS;
+
+        float db = p(0, step);
+        // Serial.print("db: ");
+        // Serial.println(db);
+        base.rotate(db);
+        
+        float dl = p(1, step);
+        // Serial.print("dl: ");
+        // Serial.println(dl);
+        lower1.rotate(dl);
+        lower2.rotate(dl);
+
+        float dm = p(2, step);
+        // Serial.print("dm: ");
+        // Serial.println(dm);
+        mid.rotate(dm);
+
+        float du = p(3, step);
+        // Serial.print("du: ");
+        // Serial.println(du);
+        upper.rotate(du);
+
+        now = millis();
+        delay(max(0, dt - (now - then)));
+    }
+    // auto b_e = p(0, t_e);
+    // auto l_e = p(1, t_e);
+    // auto m_e = p(2, t_e);
+    // auto u_e = p(3, t_e);
+
+    // Serial.println("calculated end angles:");
+    // Serial.println(b_e);
+    // Serial.println(l_e);
+    // Serial.println(m_e);
+    // Serial.println(u_e);
+
+    base.rotate(p(0, t_e));
+    lower1.rotate(p(1, t_e));
+    lower2.rotate(p(1, t_e));
+    mid.rotate(p(2, t_e));
+    upper.rotate(p(3, t_e));
+}
+/**
+ * interpolates quintic polynomial assuming that start and end velocity and acceleration are all 0
+ */
+inline void interpolate_quintic(float theta_0, float theta_f, float t_s, float t_e, float* trajectory) {
+    using namespace BLA;
+    float s = t_s, s2 = pow(t_s, 2), s3 = pow(t_s, 3), s4 = pow(t_s, 4), s5 = pow(t_s, 5);
+    float t = t_e, t2 = pow(t_e, 2), t3 = pow(t_e, 3), t4 = pow(t_e, 4), t5 = pow(t_e, 5);
+    // Serial.print("theta0: "); Serial.print(theta_0); Serial.print(" , theta_f: "); Serial.print(theta_f);
+    // Serial.print(", t_s: "); Serial.print(t_s); Serial.print(" , t_e: "); Serial.println(t_e);
+
+    Matrix<6, 6> A = {
+                      1, s, s2,  s3,     s4,     s5,
+                      1, t, t2,  t3,     t4,     t5,
+                      0, 1, 2*s, 3*s2,   4*s3,   5*s4,
+                      0, 1, 2*t, 3*t2,   4*t3,   5*t4,
+                      0, 0, 2,   6*s,    12*s2,  20*s3,
+                      0, 0, 2,   6*t,    12*s2,  20*s3
+                      };
+    
+    Matrix<6> b =   {theta_0, theta_f, 0, 0, 0, 0};
+
+    Matrix<6> a_vec = LUSolve(LUDecompose(A), b);
+
+    // Serial.print("Theta_0: ");
+    // Serial.println(theta_0);
+    // Serial.print("Theta_f: ");
+    // Serial.println(theta_f);
+
+    //Serial.println("Interpolated quintic");
+    for(int i = 0; i < 6; i++) {
+        trajectory[i] = a_vec(i);
+        //Serial.println(trajectory[i]);
+
+    }
+
+  }
+
+/**
+ * plans a trajectory for each theta_0_i in theta_0 and theta_f_i in theta_f (both of length thetaSize)
+ * each trajectory will be {timesteps} long, and will be stored in the matrix {trajectories} (must be pre-allocated)
+ * 
+ * the first trajectory in timesteps will be the first step away from the initial theta, the last step will be the theta_f vector
+ */
+inline void plan_trajectory(const float* theta_0, const float* theta_f, unsigned int thetaSize, float duration, float** trajectories) {
+    for(unsigned int i = 0; i < thetaSize; i++) {
+        interpolate_quintic(theta_0[i], theta_f[i], 0, duration, trajectories[i]);
+    }
+}
+
+/**
+ * computes the inverse kinematics of the end-effector transform matrix, output is stored in the theats array.
+ * @return 0 if ok,
+ * @return 1 if sin(Phi) or cos(Phi) is not in [-1,1],
+ * @return 2 if cos(theta_3) or sin(theta_3) is not in [-1,1],
+ * @return 3 if any thetas are nan
+ */
+inline int inverse_kinematics(const BLA::Matrix<4, 4> &transform, float thetas[2][4]) {
+    const float x = transform(0, 3); // these might be flipped
+    const float y = transform(1, 3);
+    const float z = transform(2, 3);
+
+    const float x2 = x*x;
+    const float y2 = y*y;
+    const float z2 = z*z;
+
+    const float sinPhi = transform(2, 0), cosPhi = transform(2,1);
+
+    const float cosTheta3 = (x2 + y2 + z2 - l2 * l2 - l3 * l3) / (2 * l2 * l3);
+    const float sinTheta3 = sqrt(1 - (cosTheta3 * cosTheta3));
+    
+    if(std::isnan(sinPhi) || std::isnan(cosPhi) || sinPhi < -1 || sinPhi > 1 || cosPhi < -1 || cosPhi > 1) {
+        return 1;
+    }
+
+    thetas[0][0] = std::atan2(y, x);
+    thetas[1][0] = thetas[0][0];
+
+    thetas[0][2] = std::atan2(sinTheta3, cosTheta3);
+    thetas[1][2] = std::atan2(-sinTheta3, cosTheta3);
+
+    const float alpha = std::atan2(z, sqrt(x * x + y * y));
+    const float longPart = l2 + l3*cosTheta3;
+    thetas[0][1] = alpha - std::atan2(l3*sinTheta3,  longPart);
+    thetas[1][1] = alpha - std::atan2(-l3*sinTheta3, longPart);
+
+    const float phi = std::atan2(sinPhi, cosPhi);
+    thetas[0][3] = phi - thetas[0][2] - thetas[0][1];
+    thetas[1][3] = phi - thetas[1][2] - thetas[1][1];
+    
+    Serial.println("Inverse Kinematics results: ");
+    for(int i = 0; i < 4; i++) {
+      Serial.print(thetas[0][i]);
+      Serial.print(", ");
+        if(std::isnan(thetas[0][i])) {
+            return 3;
+        }
+    }
+    Serial.println("");
+    for(int i = 0; i < 4; i++) {
+      Serial.print(thetas[1][i]);
+      Serial.print(", ");
+        if(std::isnan(thetas[1][i])) {
+            return 3;
+        }
+    }   
+    Serial.println("");
+    
+    return 0;
+}
+
+inline BLA::Matrix<4, 4> forward_kinematics(const float *thetas) {
+    const float t = thetas[0];
+    const float g = thetas[1] + thetas[2];
+    const float p = g + thetas[3];
+
+    const float cos_t = cos(t);
+    const float cos_p = cos(p);
+    const float sin_t = sin(t);
+    const float sin_p = sin(p);
+    
+    BLA::Matrix<4, 4> m = {
+        cos_t * cos_p,      -cos_t * sin_p,     sin_t,       l2*cos_t*cos(thetas[1]) + l3*cos_t*cos(g),
+        sin_t * cos_p,      -sin_t * sin_p,     -cos_t,      l2*sin_t*cos(thetas[1]) + l3*sin_t*cos(g),
+        sin_p,              cos_p,              0,           l2*sin(thetas[1]) + l3*sin(g),
+        0,                   0,                 0,           1
+    };
+    Serial.println("checking orthonormallity");
+    Serial.println(cos_t * cos_p  *   -cos_t*sin_p + sin_t * cos_p   *   -sin_t*sin_p + sin_p  *        cos_p);
+    return m;
+
+}
+
+
+
+
+inline void debugJointPositions() {
+    Serial.println("Current Joint Positions (degrees):");
+    Serial.print("Base Position: ");
+    Serial.println(base.position * RAD_TO_DEG, 2); // Convert to degrees, print with 2 decimal places
+    Serial.print("Lower1 Position: ");
+    Serial.println(lower1.position * RAD_TO_DEG, 2);
+    Serial.print("Lower2 Position: ");
+    Serial.println(lower2.position * RAD_TO_DEG, 2);
+    Serial.print("Mid Position: ");
+    Serial.println(mid.position * RAD_TO_DEG, 2);
+    Serial.print("Upper Position: ");
+    Serial.println(upper.position * RAD_TO_DEG, 2);
+    Serial.print("Gripper Position: ");
+    Serial.println(grip.position * RAD_TO_DEG, 2);
+    Serial.println("------------------------------");
+    Serial.print("Current state: ");
+    Serial.println(state);
+    Serial.println("------------------------------");
+
+}
+// calculates the minimum time needed for each joint and returns the maximal value
+inline float maxTime(const float* theta_s, const float* theta_f, Joint** joints, int numJoints) {
+    float derived_time[numJoints];
+    for(int i = 0; i < numJoints; i++) {
+        derived_time[i] = abs(theta_s[i] - theta_f[i]) / joints[i]->maxVelocity;
+    }
+    std::sort(derived_time, derived_time + numJoints);
+//    Serial.println("times:");
+//    for(int i = 0; i < numJoints; i++) {
+//        Serial.println(derived_time[i]);
+//    }
+    return derived_time[numJoints - 1];
+}
+
+inline bool canAllReach(float thetas[4]) {
+    auto checkReach = [thetas](Joint *j, int i, const char *name) {
+        bool b = j->canReach(thetas[i]);
+        if(b) {
+            return b;
+        }
+        Serial.print(name);
+        Serial.print(" cannot reach ");
+        Serial.print(thetas[i]);
+        Serial.print("min angle: ");
+        Serial.print(j->minAngle);
+        Serial.print(", max angle: ");
+        Serial.println(j->maxAngle);
+        return false;
+    };
+    if(!checkReach(&base, 0, "Base")
+        || !checkReach(&lower1, 1, "Lower1")
+        || !checkReach(&lower2, 1, "Lower2")
+        || !checkReach(&mid, 2, "Mid")
+        || !checkReach(&upper, 3, "Upper")) {
+        return false;
+    }
+    return true;
+}
+
+inline float* reachable_theta(float thetas[2][4]) {
+    for(int i = 0; i < 2; i++) {
+        if(canAllReach(thetas[i])) {
+            return thetas[i];
+        }
+    }
+    return nullptr;
+}
+
+
+// gets directive from http server and converts to a transform matrix
+inline BLA::Matrix<4, 4> getTransform() {
+    Directive *d = castDirective(motion_queue.pop());
+    float s = sin(d->gripperPitch);
+    float c = cos(d->gripperPitch);
+    BLA::Matrix<4, 4> transform = {
+                c, -s, 0, d->x,
+                s, c, 0, d->y,
+                0, 0, 1, d->z,
+                0, 0, 0, 1
+            };
+    BLA::Matrix<4, 4> ret = {
+                1,0,0,0,
+                0,1,0,0,
+                0,0,1,0,
+                0,0,0,1,
+    };
+    Serial.print("type: "); Serial.println(d->type);
+    switch(d->type) {
+        case RELATIVE_DIRECTIVE:
+            ret = state * transform;
+            break;
+        case ABSOLUTE_DIRECTIVE:
+            ret = zero_state * transform;
+            break;
+        // case DIRECT_DIRECTIVE:
+        //     break;
+    }
+
+    operate_gripper(d->gripperState * DEG_TO_RAD);
+
+    delete d;
+    return ret;
+}
+/**
+ * reports the status to the server thread
+ * @param failureType 1 for ok, 2 for bad input, 3 for internal error
+ * @param message the message to include (implied empty for 1)
+ */
+inline void reportStatus(int failureType, const char* message) {
+    Serial.println(message);
+    response.push((Pointer) new Response(failureType, message));
+}
+
+//----------------------------------------------------------------------
+void setup() {
+    // set all joints to base state
+    Serial.begin(9600);
+    pinMode(LED_BUILTIN, OUTPUT);
+    pwm.begin();
+
+   /*
+    * In theory the internal oscillator (clock) is 25MHz but it really isn't
+    * that precise. You can 'calibrate' this by tweaking this number until
+    * you get the PWM update frequency you're expecting!
+    * The int.osc. for the PCA9685 chip is a range between about 23-27MHz and
+    * is used for calculating things like writeMicroseconds()
+    * Analog servos run at ~50 Hz updates, It is importaint to use an
+    * oscilloscope in setting the int.osc frequency for the I2C PCA9685 chip.
+    * 1) Attach the oscilloscope to one of the PWM signal pins and ground on
+    *    the I2C PCA9685 chip you are setting the value for.
+    * 2) Adjust setOscillatorFrequency() until the PWM update frequency is the
+    *    expected value (50Hz for most ESCs)
+    * Setting the value here is specific to each individual I2C PCA9685 chip and
+    * affects the calculations for the PWM update frequency. 
+    * Failure to correctly set the int.osc value will cause unexpected PWM results
+   */
+    pwm.setOscillatorFrequency(24000000);
+    pwm.setPWMFreq(SERVO_FREQUENCY);
+
+    // state is the forward kinematics at theta_i = 0 for all i
+    float angles[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
+    BLA::Matrix<4,4> restPosition = {
+        1, 0, 0, -30,
+        0, 1, 0, 25,
+        0, 0, 1, 0,
+        0, 0, 0, 1
+    };
+    zero_state = forward_kinematics(angles[0]);
+    state = zero_state * restPosition;
+    int check = inverse_kinematics(state, angles);
+    grip.rotate(HALF_PI);
+    if(check) {
+        base.rotate(0);
+        lower1.rotate(0);
+        lower2.rotate(0);
+        mid.rotate(0);
+        upper.rotate(0);
+        state = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1
+        };
+        return;
+    }
+    const float *s = reachable_theta(angles);
+
+    base.rotate(s[0]);
+    lower1.rotate(s[1]);
+    lower2.rotate(s[1]);
+    mid.rotate(s[2]);
+    upper.rotate(s[3]);
+    
+}
+//---------------------------------------------------------------------
+void loop(){
+    delay(500);  
+
+    debugJointPositions();
+    
+    // theres 4 joints. I don't count the gripper, and lower2 is lower1 reflected across the y axis
+    const int numJoints = 4;
+    //4 joints, 5th order polynomial position function 
+    float trajectories[numJoints][6];
+    Joint* joints[numJoints] = {&base, &lower1, &mid, &upper};
+
+    auto newPos = getTransform();
+
+    digitalWrite(LED_BUILTIN, HIGH);   
+    // there are 4 thetas to consider. the 2 lower motors are redundant, have the same angle
+    // just reversed per motor
+    Serial.println("Got new transform matrix, attempting to go to:");
+    Serial.println(newPos);
+
+    float theta_f_pair[2][numJoints];
+    
+    int ok = inverse_kinematics(newPos, theta_f_pair);
+    switch (ok) {
+    case 1:
+        reportStatus(RESPONSE_BADREQUEST, "sin(Phi) or cos(Phi) is not in [-1,1]");
+        digitalWrite(LED_BUILTIN, LOW);
+        return;
+    case 2:
+        reportStatus(RESPONSE_BADREQUEST, "cos(theta_3) or sin(theta_3) is not in [-1,1]");
+        digitalWrite(LED_BUILTIN, LOW);
+        return;
+    case 3:
+        reportStatus(RESPONSE_BADREQUEST, "one of the thetas is nan");
+        digitalWrite(LED_BUILTIN, LOW);
+        return;
+    }
+
+    float *theta_f = reachable_theta(theta_f_pair);
+    
+    if(!theta_f) {
+        reportStatus(RESPONSE_BADREQUEST, "The given end-effector pose is unreachable, aborting.");
+        digitalWrite(LED_BUILTIN, LOW);
+        return;
+    }
+
+    const float theta_s[numJoints] = {base.position, lower1.position, mid.position, upper.position};
+
+    
+    float t_e = maxTime(theta_s, theta_f, joints, numJoints) + 1;
+    // Serial.print("t_e: ");
+    // Serial.println(t_e);
+    //trajectory ensures that we dont get too close to max velocity
+    float *v_ptr[numJoints] = { trajectories[0], trajectories[1], trajectories[2], trajectories[3] };
+
+    plan_trajectory(theta_s, theta_f, numJoints, t_e, v_ptr);
+    
+    execute_trajectory(v_ptr, t_e);
+
+    state = newPos;
+    Serial.println("------------------------------");
+    reportStatus(RESPONSE_OK, "");
+    digitalWrite(LED_BUILTIN, LOW);
+
+}
